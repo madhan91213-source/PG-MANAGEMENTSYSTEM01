@@ -6,7 +6,12 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const databaseUrl = process.env.DB_PATH ? '' : (process.env.DATABASE_URL || '').trim();
+const rawDatabaseUrl = process.env.DB_PATH ? '' : (process.env.DATABASE_URL || '').trim();
+// Supabase Session Pooler (:5432) caps at 15 total clients across Vercel lambdas + local.
+// Auto-route pooler URLs to Transaction Mode (:6543) so serverless & local never hit EMAXCONNSESSION.
+const databaseUrl = rawDatabaseUrl.includes('.pooler.supabase.com:5432/')
+  ? rawDatabaseUrl.replace('.pooler.supabase.com:5432/', '.pooler.supabase.com:6543/')
+  : rawDatabaseUrl;
 export const isPostgres = Boolean(databaseUrl);
 
 let pool = null;
@@ -87,8 +92,9 @@ export async function initDatabase() {
       connectionString: databaseUrl,
       ssl: { rejectUnauthorized: false },
       max: process.env.VERCEL ? 1 : 3,
-      idleTimeoutMillis: 4000,
+      idleTimeoutMillis: 2000,
       connectionTimeoutMillis: 10000,
+      allowExitOnIdle: true,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,
     });
