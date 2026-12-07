@@ -171,17 +171,28 @@ app.post('/api/auth/login', async (req, res) => {
   }
 
   const user = await queryOne('SELECT * FROM users WHERE phone = ?', [phone]);
-  if (!user || !verifyPin(pin, user.pin_hash)) {
+  const accessPinRow = await queryOne("SELECT value FROM settings WHERE key = 'access_pin_hash'");
+  const matchesUserPin = user ? verifyPin(pin, user.pin_hash) : false;
+  const matchesSharedPin = user && accessPinRow?.value ? verifyPin(pin, accessPinRow.value) : false;
+  const pinValid =
+    user &&
+    (user.role === 'super_admin' ? matchesUserPin : accessPinRow?.value ? matchesSharedPin : matchesUserPin);
+
+  if (!user || !pinValid) {
     return res.status(401).json({ error: 'Invalid phone number or PIN.' });
   }
-  if (user.status === 'revoked') {
-    return res.status(403).json({
-      error: 'Your access has been revoked by the Admin.',
-      accountStatus: 'revoked',
-    });
-  }
 
-  if (deviceInfo) {
+  if (user.status === 'revoked') {
+    const now = new Date().toISOString();
+    await execute("UPDATE users SET status = 'approved', device_info = ?, reviewed_at = ? WHERE id = ?", [
+      deviceInfo || user.device_info,
+      now,
+      user.id,
+    ]);
+    user.status = 'approved';
+    user.reviewed_at = now;
+    if (deviceInfo) user.device_info = deviceInfo;
+  } else if (deviceInfo) {
     await execute('UPDATE users SET device_info = ? WHERE id = ?', [deviceInfo, user.id]);
     user.device_info = deviceInfo;
   }
@@ -330,6 +341,27 @@ app.post('/api/admin/users/:id/decision', requireAdminPrivilege, async (req, res
   );
 
   res.json({ user: updated });
+});
+
+app.delete('/api/admin/users/:id', requireAdminPrivilege, async (req, res) => {
+  const targetId = Number(req.params.id);
+  const target = await queryOne('SELECT * FROM users WHERE id = ?', [targetId]);
+  if (!target) {
+    return res.status(404).json({ error: 'User not found.' });
+  }
+  if (target.role === 'super_admin') {
+    return res.status(403).json({ error: 'Primary owner account cannot be deleted.' });
+  }
+  if (target.id === req.user.id) {
+    return res.status(400).json({ error: 'You cannot delete your own active account.' });
+  }
+  if (target.role === 'admin' && req.user.role !== 'super_admin') {
+    return res.status(403).json({ error: 'Only the Primary Owner can delete another Admin account.' });
+  }
+
+  notifyUserRevoked(targetId, 'Your account was removed by the Admin.');
+  await execute('DELETE FROM users WHERE id = ?', [targetId]);
+  res.json({ deleted: true, id: targetId });
 });
 
 app.post('/api/admin/users/:id/role', requirePrimaryOwner, async (req, res) => {

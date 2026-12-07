@@ -11,10 +11,12 @@ import {
   ShieldMinus,
   ShieldPlus,
   Smartphone,
+  Trash2,
   UserCheck,
   UserX,
   X,
 } from 'lucide-react';
+import ModalDialog from './ModalDialog.jsx';
 import { apiRequest } from '../api.js';
 import { formatDateTimeShort } from '../utils.js';
 import { RentmateSpinner } from './RentmateEmblem.jsx';
@@ -25,6 +27,8 @@ export default function AccessRequestsTab({ users, currentUser, onRefresh }) {
 
   const [filter, setFilter] = useState('all'); // 'all' | 'pending' | 'approved' | 'blocked'
   const [busyId, setBusyId] = useState(null);
+  const [confirmDeleteUser, setConfirmDeleteUser] = useState(null);
+  const [deleteLoading, setDeleteLoading] = useState(false);
   const [feedback, setFeedback] = useState('');
   const [actionError, setActionError] = useState('');
 
@@ -69,6 +73,24 @@ export default function AccessRequestsTab({ users, currentUser, onRefresh }) {
       setActionError(err.message);
     } finally {
       setBusyId(null);
+    }
+  }
+
+  async function handleConfirmDeleteUser() {
+    if (!confirmDeleteUser) return;
+    setDeleteLoading(true);
+    setFeedback('');
+    setActionError('');
+    try {
+      await apiRequest(`/api/admin/users/${confirmDeleteUser.id}`, { method: 'DELETE' });
+      setFeedback(`Deleted ${confirmDeleteUser.name} (${confirmDeleteUser.phone}).`);
+      setConfirmDeleteUser(null);
+      onRefresh();
+    } catch (err) {
+      setActionError(err.message);
+      setConfirmDeleteUser(null);
+    } finally {
+      setDeleteLoading(false);
     }
   }
 
@@ -323,14 +345,24 @@ export default function AccessRequestsTab({ users, currentUser, onRefresh }) {
                             )}
 
                             {canDecide && !isPending && !isApproved && (
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-primary"
-                                disabled={isBusy}
-                                onClick={() => handleDecision(u, 'approve')}
-                              >
-                                {isBusy ? <RentmateSpinner size="xs" /> : <UserCheck size={16} />} Grant Access
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-primary"
+                                  disabled={isBusy}
+                                  onClick={() => handleDecision(u, 'approve')}
+                                >
+                                  {isBusy ? <RentmateSpinner size="xs" /> : <UserCheck size={16} />} Grant Access
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-danger-outline"
+                                  disabled={isBusy}
+                                  onClick={() => setConfirmDeleteUser(u)}
+                                >
+                                  <Trash2 size={15} /> Delete
+                                </button>
+                              </>
                             )}
                           </>
                         )}
@@ -450,6 +482,40 @@ export default function AccessRequestsTab({ users, currentUser, onRefresh }) {
         </form>
       </section>
       )}
+
+      <ModalDialog
+        open={Boolean(confirmDeleteUser)}
+        onClose={() => !deleteLoading && setConfirmDeleteUser(null)}
+        title={confirmDeleteUser ? `Delete ${confirmDeleteUser.name}?` : 'Delete User'}
+        titleId="delete-user-title"
+      >
+        <div className="stack-form">
+          <p className="muted">
+            Permanently remove <strong>{confirmDeleteUser?.name}</strong> (<code>{confirmDeleteUser?.phone}</code>)
+            from Access Requests? They will need Admin approval again if they re-register.
+          </p>
+          <div className="dialog-actions">
+            <button
+              type="button"
+              className="btn btn-outline"
+              autoFocus
+              disabled={deleteLoading}
+              onClick={() => setConfirmDeleteUser(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              disabled={deleteLoading}
+              onClick={handleConfirmDeleteUser}
+            >
+              {deleteLoading ? <RentmateSpinner size="xs" /> : <Trash2 size={16} />}
+              {deleteLoading ? 'Deleting...' : 'Delete User'}
+            </button>
+          </div>
+        </div>
+      </ModalDialog>
     </div>
   );
 }
