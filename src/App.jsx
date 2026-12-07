@@ -46,6 +46,7 @@ export default function App() {
   const [notifOpen, setNotifOpen] = useState(false);
   const [dismissedNotifKeys, setDismissedNotifKeys] = useState([]);
   const [revokedNotice, setRevokedNotice] = useState('');
+  const [serverError, setServerError] = useState('');
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [refreshSuccess, setRefreshSuccess] = useState(false);
 
@@ -58,6 +59,7 @@ export default function App() {
   const loadHealthAndAuth = useCallback(async () => {
     try {
       const health = await apiRequest('/api/health');
+      setServerError('');
       setHasUsers(Boolean(health.hasUsers));
       setPgName(health.pgName || 'PG Rent Manager');
 
@@ -75,7 +77,9 @@ export default function App() {
       }
       return { ok: true, user: null };
     } catch (err) {
-      return { ok: false, error: err.message || 'Unable to reach server' };
+      const msg = err.message || 'Unable to reach server';
+      setServerError(msg);
+      return { ok: false, error: msg };
     } finally {
       setBootLoading(false);
     }
@@ -269,9 +273,10 @@ export default function App() {
         hasUsers={hasUsers}
         pgName={pgName}
         pendingUser={user}
-        sessionNotice={revokedNotice}
+        sessionNotice={revokedNotice || serverError}
         onAuthenticated={(res) => {
           setRevokedNotice('');
+          setServerError('');
           setUser(res.user);
           if (res.settings) setSettings(res.settings);
           setHasUsers(true);

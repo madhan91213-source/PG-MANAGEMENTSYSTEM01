@@ -67,7 +67,7 @@ export async function initDatabase() {
     pool = new pg.Pool({
       connectionString: databaseUrl,
       ssl: { rejectUnauthorized: false },
-      max: 10,
+      max: process.env.VERCEL ? 3 : 10,
       idleTimeoutMillis: 20000,
       connectionTimeoutMillis: 10000,
       keepAlive: true,
@@ -158,6 +158,11 @@ export async function initDatabase() {
     }
     rootExecutor = createPgExecutor(pool);
   } else {
+    if (process.env.VERCEL && !process.env.DB_PATH) {
+      throw new Error(
+        'DATABASE_URL environment variable is not set on Vercel. Add your Supabase DATABASE_URL in Vercel Project Settings -> Environment Variables and redeploy.'
+      );
+    }
     const { DatabaseSync } = await import('node:sqlite');
     const dataDir = path.join(__dirname, '..', 'data');
     if (!fs.existsSync(dataDir)) {
