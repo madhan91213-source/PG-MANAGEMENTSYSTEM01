@@ -23,18 +23,43 @@ import PgGroupModal from './components/PgGroupModal.jsx';
 import ModalDialog from './components/ModalDialog.jsx';
 import { RentmateSpinner } from './components/RentmateEmblem.jsx';
 
+const WORKSPACE_CACHE_KEY = 'rentmate_workspace_cache';
+
+function readWorkspaceCache() {
+  try {
+    const raw = localStorage.getItem(WORKSPACE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && parsed.user?.status === 'approved' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeWorkspaceCache(payload) {
+  try {
+    if (!payload) localStorage.removeItem(WORKSPACE_CACHE_KEY);
+    else localStorage.setItem(WORKSPACE_CACHE_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export default function App() {
-  const [bootLoading, setBootLoading] = useState(true);
-  const [hasUsers, setHasUsers] = useState(false);
-  const [pgName, setPgName] = useState('RENTMATE');
-  const [user, setUser] = useState(null);
-  const [settings, setSettings] = useState(null);
+  const initialToken = getToken();
+  const initialCache = initialToken ? readWorkspaceCache() : null;
+
+  const [bootLoading, setBootLoading] = useState(() => !initialCache);
+  const [hasUsers, setHasUsers] = useState(() => Boolean(initialCache));
+  const [pgName, setPgName] = useState(() => initialCache?.pgName || 'RENTMATE');
+  const [user, setUser] = useState(() => initialCache?.user || null);
+  const [settings, setSettings] = useState(() => initialCache?.settings || null);
 
   const [tab, setTab] = useState('dashboard'); // 'dashboard' | 'rooms' | 'tenants' | 'access' | 'settings'
-  const [dashboard, setDashboard] = useState(null);
-  const [rooms, setRooms] = useState([]);
-  const [tenants, setTenants] = useState([]);
-  const [adminUsers, setAdminUsers] = useState([]);
+  const [dashboard, setDashboard] = useState(() => initialCache?.dashboard || null);
+  const [rooms, setRooms] = useState(() => initialCache?.rooms || []);
+  const [tenants, setTenants] = useState(() => initialCache?.tenants || []);
+  const [adminUsers, setAdminUsers] = useState(() => initialCache?.adminUsers || []);
   const [refreshing, setRefreshing] = useState(false);
 
   // Modals
@@ -55,26 +80,71 @@ export default function App() {
     typeof Notification === 'undefined' ? 'unsupported' : Notification.permission
   );
   const notifiedKeyRef = useRef('');
+  const lastFetchRef = useRef(0);
+
+  const applyWorkspace = useCallback((ws) => {
+    if (!ws) return;
+    lastFetchRef.current = Date.now();
+    setServerError('');
+    setHasUsers(true);
+    if (ws.user) setUser(ws.user);
+    if (ws.pgName) setPgName(ws.pgName);
+    if (ws.settings) setSettings(ws.settings);
+    if (ws.dashboard) setDashboard(ws.dashboard);
+    if (ws.rooms) setRooms(ws.rooms);
+    if (ws.tenants) setTenants(ws.tenants);
+    if (ws.adminUsers) setAdminUsers(ws.adminUsers);
+    writeWorkspaceCache(ws);
+
+    if (ws.dashboard && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      const dueCount = ws.dashboard.dueAlerts?.length || 0;
+      const reqCount = ws.dashboard.pendingRequests?.length || 0;
+      const key = `${dueCount}-${reqCount}`;
+      if ((dueCount > 0 || reqCount > 0) && notifiedKeyRef.current !== key) {
+        notifiedKeyRef.current = key;
+        const parts = [];
+        if (dueCount > 0) parts.push(`${dueCount} resident(s) have rent due within 7 days`);
+        if (reqCount > 0) parts.push(`${reqCount} pending admin login request(s)`);
+        new Notification(ws.pgName || 'RENTMATE', { body: parts.join(' • ') });
+      }
+    }
+  }, []);
 
   const loadHealthAndAuth = useCallback(async () => {
     try {
+      if (getToken()) {
+        try {
+          const ws = await apiRequest('/api/workspace');
+          applyWorkspace(ws);
+          return { ok: true, user: ws.user };
+        } catch (err) {
+          if (err.status === 403 && err.data?.accountStatus) {
+            const [health, me] = await Promise.all([apiRequest('/api/health'), apiRequest('/api/auth/me')]);
+            setServerError('');
+            setHasUsers(Boolean(health.hasUsers));
+            setPgName(health.pgName || 'RENTMATE');
+            setUser(me.user);
+            writeWorkspaceCache(null);
+            return { ok: true, user: me.user };
+          }
+          if (err.status === 401) {
+            setToken('');
+            writeWorkspaceCache(null);
+            setUser(null);
+            const health = await apiRequest('/api/health');
+            setServerError('');
+            setHasUsers(Boolean(health.hasUsers));
+            setPgName(health.pgName || 'RENTMATE');
+            return { ok: false, user: null };
+          }
+          throw err;
+        }
+      }
+
       const health = await apiRequest('/api/health');
       setServerError('');
       setHasUsers(Boolean(health.hasUsers));
-      setPgName(health.pgName || 'PG Rent Manager');
-
-      if (getToken()) {
-        try {
-          const me = await apiRequest('/api/auth/me');
-          setUser(me.user);
-          if (me.settings) setSettings(me.settings);
-          return { ok: true, user: me.user };
-        } catch {
-          setToken('');
-          setUser(null);
-          return { ok: false, user: null };
-        }
-      }
+      setPgName(health.pgName || 'RENTMATE');
       return { ok: true, user: null };
     } catch (err) {
       const msg = err.message || 'Unable to reach server';
@@ -83,65 +153,26 @@ export default function App() {
     } finally {
       setBootLoading(false);
     }
-  }, []);
+  }, [applyWorkspace]);
 
   const isAdmin = user?.role === 'super_admin' || user?.role === 'admin';
 
   const loadWorkspaceData = useCallback(
     async (showSpinner = false) => {
+      if (!getToken()) return;
       if (showSpinner) setRefreshing(true);
       try {
-        const calls = [
-          apiRequest('/api/dashboard'),
-          apiRequest('/api/rooms'),
-          apiRequest('/api/tenants?status=all'),
-          isAdmin ? apiRequest('/api/admin/users') : Promise.resolve({ users: [] }),
-          apiRequest('/api/settings'),
-        ];
-        const results = await Promise.allSettled(calls);
-
-        const authFailure = results.find(
-          (r) => r.status === 'rejected' && (r.reason?.status === 401 || r.reason?.status === 403)
-        );
-        if (authFailure) {
+        const ws = await apiRequest('/api/workspace');
+        applyWorkspace(ws);
+      } catch (err) {
+        if (err.status === 401 || err.status === 403) {
           loadHealthAndAuth();
-          return;
-        }
-
-        const [dashR, roomsR, tenantsR, usersR, settingsR] = results;
-        const dashRes = dashR.status === 'fulfilled' ? dashR.value : null;
-        const settingsRes = settingsR.status === 'fulfilled' ? settingsR.value : null;
-
-        if (dashRes) setDashboard(dashRes);
-        if (roomsR.status === 'fulfilled') setRooms(roomsR.value.rooms || []);
-        if (tenantsR.status === 'fulfilled') setTenants(tenantsR.value.tenants || []);
-        if (usersR.status === 'fulfilled') setAdminUsers(usersR.value.users || []);
-        if (settingsRes) {
-          setSettings(settingsRes.settings || null);
-          if (settingsRes.settings?.pg_name) {
-            setPgName(settingsRes.settings.pg_name);
-          }
-        }
-
-        if (dashRes && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-          const dueCount = dashRes.dueAlerts?.length || 0;
-          const reqCount = dashRes.pendingRequests?.length || 0;
-          const key = `${dueCount}-${reqCount}`;
-          if ((dueCount > 0 || reqCount > 0) && notifiedKeyRef.current !== key) {
-            notifiedKeyRef.current = key;
-            const parts = [];
-            if (dueCount > 0) parts.push(`${dueCount} resident(s) have rent due within 7 days`);
-            if (reqCount > 0) parts.push(`${reqCount} pending admin login request(s)`);
-            new Notification(settingsRes?.settings?.pg_name || 'PG Rent Manager', {
-              body: parts.join(' • '),
-            });
-          }
         }
       } finally {
         setRefreshing(false);
       }
     },
-    [loadHealthAndAuth, isAdmin]
+    [applyWorkspace, loadHealthAndAuth]
   );
 
   useEffect(() => {
@@ -173,6 +204,7 @@ export default function App() {
       setLogoutConfirmOpen(false);
       setNotifOpen(false);
       setToken('');
+      writeWorkspaceCache(null);
       setUser(null);
       setDashboard(null);
       setRooms([]);
@@ -194,7 +226,9 @@ export default function App() {
 
   useEffect(() => {
     if (user?.status === 'approved') {
-      loadWorkspaceData();
+      if (Date.now() - lastFetchRef.current > 5000) {
+        loadWorkspaceData(false);
+      }
 
       let es = null;
       const token = getToken();
@@ -219,8 +253,9 @@ export default function App() {
         } else {
           apiRequest('/api/auth/me').catch(() => {});
         }
-      }, 8000);
+      }, 20000);
       const onFocus = () => {
+        if (Date.now() - lastFetchRef.current < 6000) return;
         if (!anyModalOpenRef.current) loadWorkspaceData(false);
         else apiRequest('/api/auth/me').catch(() => {});
       };
@@ -235,13 +270,9 @@ export default function App() {
 
   async function handleManualRefresh() {
     if (refreshing) return;
-    setRefreshing(true);
-    setRefreshSuccess(false);
-    const minSpin = new Promise((r) => setTimeout(r, 350));
-    await Promise.all([loadHealthAndAuth(), loadWorkspaceData(true), minSpin]);
-    setRefreshing(false);
+    await loadWorkspaceData(true);
     setRefreshSuccess(true);
-    setTimeout(() => setRefreshSuccess(false), 2000);
+    setTimeout(() => setRefreshSuccess(false), 1800);
   }
 
   async function handleEnableBrowserNotif() {

@@ -16,6 +16,11 @@ export const isPostgres = Boolean(databaseUrl);
 
 let pool = null;
 let sqliteDb = null;
+let cachedSettings = null;
+
+export function invalidateSettingsCache() {
+  cachedSettings = null;
+}
 
 function toPgSql(sql) {
   let idx = 0;
@@ -91,7 +96,7 @@ export async function initDatabase() {
     pool = new pg.Pool({
       connectionString: databaseUrl,
       ssl: { rejectUnauthorized: false },
-      max: process.env.VERCEL ? 1 : 3,
+      max: process.env.VERCEL ? 2 : 5,
       idleTimeoutMillis: 2000,
       connectionTimeoutMillis: 10000,
       allowExitOnIdle: true,
@@ -103,7 +108,12 @@ export async function initDatabase() {
     });
     const client = await pool.connect();
     try {
-      await client.query(`
+      const checkRes = await client.query(
+        "SELECT to_regclass('public.tenants') AS tbl, EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name = 'tenants' AND column_name = 'roommates') AS has_cols"
+      );
+      const schemaReady = Boolean(checkRes.rows[0]?.tbl && checkRes.rows[0]?.has_cols);
+      if (!schemaReady) {
+        await client.query(`
         CREATE TABLE IF NOT EXISTS settings (
           key TEXT PRIMARY KEY,
           value TEXT NOT NULL
@@ -178,6 +188,7 @@ export async function initDatabase() {
         ALTER TABLE tenants ENABLE ROW LEVEL SECURITY;
         ALTER TABLE payments ENABLE ROW LEVEL SECURITY;
       `);
+      }
     } finally {
       client.release();
     }
@@ -284,12 +295,22 @@ export async function initDatabase() {
     auth_secret: crypto.randomBytes(32).toString('hex'),
   };
 
-  for (const [k, v] of Object.entries(defaultSettings)) {
-    await rootExecutor.execute(
-      'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING',
-      [k, v]
-    );
+  const existingRows = await rootExecutor.queryAll('SELECT key, value FROM settings');
+  const nextCache = {};
+  for (const r of existingRows) {
+    nextCache[r.key] = r.value;
   }
+
+  for (const [k, v] of Object.entries(defaultSettings)) {
+    if (nextCache[k] === undefined) {
+      await rootExecutor.execute(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING',
+        [k, v]
+      );
+      nextCache[k] = String(v);
+    }
+  }
+  cachedSettings = nextCache;
 }
 
 export function queryAll(sql, params = []) {
@@ -350,25 +371,40 @@ export async function transaction(fn) {
   }
 }
 
+async function ensureSettingsCache() {
+  if (cachedSettings) return cachedSettings;
+  const rows = await queryAll('SELECT key, value FROM settings');
+  const next = {};
+  for (const r of rows) {
+    next[r.key] = r.value;
+  }
+  cachedSettings = next;
+  return cachedSettings;
+}
+
 export async function getSetting(key) {
-  const row = await queryOne('SELECT value FROM settings WHERE key = ?', [key]);
-  return row ? row.value : null;
+  const map = await ensureSettingsCache();
+  return map[key] ?? null;
 }
 
 export async function setSetting(key, value) {
+  const valStr = String(value);
   await execute(
     'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value',
-    [key, String(value)]
+    [key, valStr]
   );
+  if (cachedSettings) {
+    cachedSettings[key] = valStr;
+  }
 }
 
 export async function getAllSettings() {
-  const rows = await queryAll(
-    "SELECT key, value FROM settings WHERE key NOT IN ('auth_secret', 'access_pin_hash')"
-  );
+  const map = await ensureSettingsCache();
   const result = {};
-  for (const r of rows) {
-    result[r.key] = r.value;
+  for (const [k, v] of Object.entries(map)) {
+    if (k !== 'auth_secret' && k !== 'access_pin_hash') {
+      result[k] = v;
+    }
   }
   return result;
 }

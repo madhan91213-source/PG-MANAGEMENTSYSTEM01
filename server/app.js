@@ -8,6 +8,7 @@ import {
   getSetting,
   initDatabase,
   insert,
+  invalidateSettingsCache,
   isPostgres,
   normalizePhone,
   queryAll,
@@ -285,6 +286,7 @@ app.post('/api/auth/change-pin', requireAdminPrivilege, async (req, res) => {
       [nextHash]
     );
   });
+  invalidateSettingsCache();
   res.json({ ok: true });
 });
 
@@ -433,6 +435,103 @@ app.put('/api/settings', requireAdminPrivilege, async (req, res) => {
     await setSetting('whatsapp_template', tpl);
   }
   res.json({ settings: await getAllSettings() });
+});
+
+// ==================== WORKSPACE BOOTSTRAP (SINGLE FAST CALL) ====================
+
+app.get('/api/workspace', requireApprovedAdmin, async (req, res) => {
+  const alertDays = Number(await getSetting('due_alert_days')) || 7;
+  const today = getLocalTodayISO();
+  const userIsAdmin = isAdminRole(req.user);
+
+  const [rooms, tenantsRaw, adminUsers, settings] = await Promise.all([
+    queryAll('SELECT * FROM rooms ORDER BY room_number ASC'),
+    queryAll(
+      `SELECT t.*, r.room_number, r.floor,
+              COALESCE(ps.total_paid_all_time, 0) AS total_paid_all_time,
+              COALESCE(ps.payment_count, 0) AS payment_count
+       FROM tenants t
+       JOIN rooms r ON r.id = t.room_id
+       LEFT JOIN (
+         SELECT tenant_id, SUM(amount) AS total_paid_all_time, COUNT(*) AS payment_count
+         FROM payments
+         GROUP BY tenant_id
+       ) ps ON ps.tenant_id = t.id
+       ORDER BY CASE WHEN t.status = 'active' THEN 0 ELSE 1 END, t.cycle_end_date ASC, t.name ASC`
+    ),
+    userIsAdmin
+      ? queryAll(
+          `SELECT id, name, phone, role, status, device_info, created_at, reviewed_at
+           FROM users
+           ORDER BY
+             CASE status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 WHEN 'rejected' THEN 2 ELSE 3 END,
+             created_at DESC`
+        )
+      : Promise.resolve([]),
+    getAllSettings(),
+  ]);
+
+  const tenants = tenantsRaw.map((t) => enrichTenantWithRentStatus(t, alertDays, today));
+  const activeTenants = tenants.filter((t) => t.status === 'active');
+  const dueAlerts = activeTenants.filter((t) => t.is_due_alert).sort((a, b) => a.days_left - b.days_left);
+
+  const pendingRequests = userIsAdmin ? adminUsers.filter((u) => u.status === 'pending') : [];
+
+  const totalCapacity = rooms.reduce((sum, r) => sum + Number(r.capacity), 0);
+  const totalOccupied = activeTenants.length;
+  const totalExpectedRent = activeTenants.reduce((sum, t) => sum + t.rent_amount, 0);
+  const collectedThisCycle = activeTenants.reduce((sum, t) => sum + t.paid_amount, 0);
+  const totalPendingBalance = activeTenants.reduce((sum, t) => sum + t.balance_amount, 0);
+  const dueSoonCount = dueAlerts.filter((t) => t.due_urgency === 'due_soon').length;
+  const overdueCount = dueAlerts.filter((t) => t.due_urgency === 'overdue').length;
+  const dueAlertTotalBalance = dueAlerts.reduce((sum, t) => sum + t.balance_amount, 0);
+
+  const tenantsByRoom = new Map();
+  for (const t of activeTenants) {
+    if (!tenantsByRoom.has(t.room_id)) tenantsByRoom.set(t.room_id, []);
+    tenantsByRoom.get(t.room_id).push(t);
+  }
+  const enrichedRooms = rooms.map((r) => {
+    const residents = tenantsByRoom.get(r.id) || [];
+    return {
+      ...r,
+      capacity: Number(r.capacity),
+      default_rent: Number(r.default_rent) || 0,
+      occupied_count: residents.length,
+      available_beds: Math.max(0, Number(r.capacity) - residents.length),
+      is_full: residents.length >= Number(r.capacity),
+      residents,
+    };
+  });
+
+  res.json({
+    user: sanitizeUser(req.user),
+    pgName: settings.pg_name || 'RENTMATE',
+    settings,
+    dashboard: {
+      today,
+      alertDays,
+      stats: {
+        totalRooms: rooms.length,
+        totalCapacity,
+        totalOccupied,
+        availableBeds: Math.max(0, totalCapacity - totalOccupied),
+        activeTenants: totalOccupied,
+        dueSoonCount,
+        overdueCount,
+        dueAlertTotalBalance,
+        totalExpectedRent,
+        collectedThisCycle,
+        totalPendingBalance,
+        pendingRequestsCount: pendingRequests.length,
+      },
+      dueAlerts,
+      pendingRequests,
+    },
+    rooms: enrichedRooms,
+    tenants,
+    adminUsers,
+  });
 });
 
 // ==================== DASHBOARD ====================
@@ -662,6 +761,10 @@ async function syncRoommatesForRoom(exec, roomId) {
 }
 
 async function syncAllRoommates() {
+  const needsSync = await queryOne(
+    "SELECT 1 FROM tenants WHERE status = 'active' AND (room_number IS NULL OR room_number = '') LIMIT 1"
+  );
+  if (!needsSync) return;
   const rooms = await queryAll('SELECT id, room_number FROM rooms');
   for (const r of rooms) {
     await execute("UPDATE tenants SET room_number = ? WHERE room_id = ? AND (room_number IS NULL OR room_number = '')", [

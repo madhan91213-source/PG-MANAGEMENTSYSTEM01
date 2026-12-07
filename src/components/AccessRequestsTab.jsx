@@ -12,7 +12,6 @@ import {
   ShieldPlus,
   Smartphone,
   Trash2,
-  UserCheck,
   UserX,
   X,
 } from 'lucide-react';
@@ -345,24 +344,14 @@ export default function AccessRequestsTab({ users, currentUser, onRefresh }) {
                             )}
 
                             {canDecide && !isPending && !isApproved && (
-                              <>
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-primary"
-                                  disabled={isBusy}
-                                  onClick={() => handleDecision(u, 'approve')}
-                                >
-                                  {isBusy ? <RentmateSpinner size="xs" /> : <UserCheck size={16} />} Grant Access
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-danger-outline"
-                                  disabled={isBusy}
-                                  onClick={() => setConfirmDeleteUser(u)}
-                                >
-                                  <Trash2 size={15} /> Delete
-                                </button>
-                              </>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-danger-outline"
+                                disabled={isBusy}
+                                onClick={() => setConfirmDeleteUser(u)}
+                              >
+                                <Trash2 size={15} /> Delete
+                              </button>
                             )}
                           </>
                         )}
