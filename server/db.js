@@ -36,23 +36,42 @@ function createSqliteExecutor(dbConn) {
   };
 }
 
-function createPgExecutor(client) {
+function createPgExecutor(client, retryOnPoolExhausted = false) {
+  const runQuery = async (sql, params = []) => {
+    const pgSql = toPgSql(sql);
+    let lastErr;
+    const maxAttempts = retryOnPoolExhausted ? 3 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        return await client.query(pgSql, params);
+      } catch (err) {
+        lastErr = err;
+        const transient =
+          err?.code === 'XX000' ||
+          err?.code === 'ECONNRESET' ||
+          /max clients reached|ECONNRESET/i.test(err?.message || '');
+        if (!transient || attempt === maxAttempts - 1) throw err;
+        await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+      }
+    }
+    throw lastErr;
+  };
   return {
     async queryAll(sql, params = []) {
-      const res = await client.query(toPgSql(sql), params);
+      const res = await runQuery(sql, params);
       return res.rows;
     },
     async queryOne(sql, params = []) {
-      const res = await client.query(toPgSql(sql), params);
+      const res = await runQuery(sql, params);
       return res.rows[0] || null;
     },
     async execute(sql, params = []) {
-      const res = await client.query(toPgSql(sql), params);
+      const res = await runQuery(sql, params);
       return { changes: Number(res.rowCount || 0), lastInsertId: 0 };
     },
     async insert(sql, params = []) {
       const withReturning = /\bRETURNING\b/i.test(sql) ? sql : `${sql.trim().replace(/;$/, '')} RETURNING id`;
-      const res = await client.query(toPgSql(withReturning), params);
+      const res = await runQuery(withReturning, params);
       return Number(res.rows[0]?.id);
     },
   };
@@ -67,8 +86,8 @@ export async function initDatabase() {
     pool = new pg.Pool({
       connectionString: databaseUrl,
       ssl: { rejectUnauthorized: false },
-      max: process.env.VERCEL ? 3 : 10,
-      idleTimeoutMillis: 20000,
+      max: process.env.VERCEL ? 1 : 3,
+      idleTimeoutMillis: 4000,
       connectionTimeoutMillis: 10000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,
@@ -156,7 +175,7 @@ export async function initDatabase() {
     } finally {
       client.release();
     }
-    rootExecutor = createPgExecutor(pool);
+    rootExecutor = createPgExecutor(pool, true);
   } else {
     if (process.env.VERCEL && !process.env.DB_PATH) {
       throw new Error(

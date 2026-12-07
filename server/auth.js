@@ -16,8 +16,16 @@ export function verifyPin(pin, storedHash) {
   return crypto.timingSafeEqual(derived, original);
 }
 
+let cachedAuthSecret = null;
+
+async function getAuthSecret() {
+  if (cachedAuthSecret) return cachedAuthSecret;
+  cachedAuthSecret = await getSetting('auth_secret');
+  return cachedAuthSecret;
+}
+
 export async function signToken(payload) {
-  const secret = await getSetting('auth_secret');
+  const secret = await getAuthSecret();
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
   const body = Buffer.from(
     JSON.stringify({
@@ -35,7 +43,7 @@ export async function verifyToken(token) {
   const parts = token.split('.');
   if (parts.length !== 3) return null;
   const [header, body, sig] = parts;
-  const secret = await getSetting('auth_secret');
+  const secret = await getAuthSecret();
   const expectedSig = crypto.createHmac('sha256', secret).update(`${header}.${body}`).digest('base64url');
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expectedSig);
@@ -65,62 +73,98 @@ export function sanitizeUser(user) {
   };
 }
 
-export async function requireAuth(req, res, next) {
+async function authenticateRequest(req, res) {
   const authHeader = req.headers.authorization || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
   const payload = await verifyToken(token);
   if (!payload || !payload.userId) {
-    return res.status(401).json({ error: 'Authentication required' });
+    res.status(401).json({ error: 'Authentication required' });
+    return null;
   }
   const user = await queryOne('SELECT * FROM users WHERE id = ?', [payload.userId]);
   if (!user) {
-    return res.status(401).json({ error: 'Account not found' });
+    res.status(401).json({ error: 'Account not found' });
+    return null;
   }
   if (user.status === 'revoked') {
-    return res.status(401).json({
+    res.status(401).json({
       error: 'Your access was revoked by the Admin.',
       accountStatus: 'revoked',
       revoked: true,
     });
+    return null;
   }
   req.user = user;
-  next();
+  return user;
+}
+
+export async function requireAuth(req, res, next) {
+  try {
+    const user = await authenticateRequest(req, res);
+    if (user) next();
+  } catch (err) {
+    next(err);
+  }
 }
 
 export function isAdminRole(user) {
   return Boolean(user && (user.role === 'super_admin' || user.role === 'admin'));
 }
 
-export function requireApprovedAdmin(req, res, next) {
-  requireAuth(req, res, () => {
-    if (req.user.status !== 'approved') {
+export async function requireApprovedAdmin(req, res, next) {
+  try {
+    const user = await authenticateRequest(req, res);
+    if (!user) return;
+    if (user.status !== 'approved') {
       return res.status(403).json({
         error: 'Account approval pending or denied',
-        accountStatus: req.user.status,
+        accountStatus: user.status,
       });
     }
     next();
-  });
+  } catch (err) {
+    next(err);
+  }
 }
 
-export function requireAdminPrivilege(req, res, next) {
-  requireApprovedAdmin(req, res, () => {
-    if (!isAdminRole(req.user)) {
+export async function requireAdminPrivilege(req, res, next) {
+  try {
+    const user = await authenticateRequest(req, res);
+    if (!user) return;
+    if (user.status !== 'approved') {
+      return res.status(403).json({
+        error: 'Account approval pending or denied',
+        accountStatus: user.status,
+      });
+    }
+    if (!isAdminRole(user)) {
       return res.status(403).json({
         error: 'View-only account: Only Admins can add, edit, or delete records.',
       });
     }
     next();
-  });
+  } catch (err) {
+    next(err);
+  }
 }
 
-export function requirePrimaryOwner(req, res, next) {
-  requireApprovedAdmin(req, res, () => {
-    if (req.user.role !== 'super_admin') {
+export async function requirePrimaryOwner(req, res, next) {
+  try {
+    const user = await authenticateRequest(req, res);
+    if (!user) return;
+    if (user.status !== 'approved') {
+      return res.status(403).json({
+        error: 'Account approval pending or denied',
+        accountStatus: user.status,
+      });
+    }
+    if (user.role !== 'super_admin') {
       return res.status(403).json({
         error: 'Only the Primary Admin can manage Admin roles.',
       });
     }
     next();
-  });
+  } catch (err) {
+    next(err);
+  }
 }
